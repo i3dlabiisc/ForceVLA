@@ -1,7 +1,7 @@
 """See _CONFIGS for the list of available configs."""
 
 import abc
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import dataclasses
 import difflib
 import logging
@@ -64,8 +64,8 @@ class AssetsConfig:
 
 @dataclasses.dataclass(frozen=True)
 class DataConfig:
-    # LeRobot repo id. If None, fake data will be created.
-    repo_id: str | None = None
+    # LeRobot repo id(s). If None, fake data will be created.
+    repo_id: str | Sequence[str] | None = None
     # Directory within the assets directory containing the data assets.
     asset_id: str | None = None
     # Contains precomputed normalization stats. If None, normalization will not be performed.
@@ -90,6 +90,11 @@ class DataConfig:
 
     # If true, will use the LeRobot dataset task to define the prompt.
     prompt_from_task: bool = False
+
+    # Optional per-dataset episode holdout: {repo_id: [episode_index, ...]} to EXCLUDE from training
+    # (e.g. the episodes the offline eval scores). None loads every episode. The data loader logs the
+    # exclusion. Norm stats are unaffected unless compute_norm_stats is run with this same config.
+    holdout_episodes: Mapping[str, Sequence[int]] | None = None
 
     # Only used for RLDS data loader (ie currently only used for DROID).
     rlds_data_dir: str | None = None
@@ -153,7 +158,7 @@ class ModelTransformFactory(GroupFactory):
 @dataclasses.dataclass(frozen=True)
 class DataConfigFactory(abc.ABC):
     # The LeRobot repo id.
-    repo_id: str = tyro.MISSING
+    repo_id: str | Sequence[str] = tyro.MISSING
     # Determines how the assets will be loaded.
     assets: AssetsConfig = dataclasses.field(default_factory=AssetsConfig)
     # Base config that will be updated by the factory.
@@ -166,6 +171,8 @@ class DataConfigFactory(abc.ABC):
     def create_base_config(self, assets_dirs: pathlib.Path) -> DataConfig:
         repo_id = self.repo_id if self.repo_id is not tyro.MISSING else None
         asset_id = self.assets.asset_id or repo_id
+        if not isinstance(asset_id, (str, type(None))):
+            raise ValueError("Multi-dataset configs must provide assets.asset_id.")
         return dataclasses.replace(
             self.base_config or DataConfig(),
             repo_id=repo_id,
@@ -413,6 +420,8 @@ class LeRobotForcevlaDataConfig(DataConfigFactory):
     """
     # Action keys that will be used to read the action sequence from the dataset.
     action_sequence_keys: Sequence[str] = ("action",)
+    # Optional per-dataset episode holdout {repo_id: [episode_index, ...]} excluded from training.
+    holdout_episodes: Mapping[str, Sequence[int]] | None = None
 
     @override
     def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
@@ -479,6 +488,7 @@ class LeRobotForcevlaDataConfig(DataConfigFactory):
             data_transforms=data_transforms,
             model_transforms=model_transforms,
             action_sequence_keys=self.action_sequence_keys,
+            holdout_episodes=self.holdout_episodes,
         )
 
 @dataclasses.dataclass(frozen=True)
@@ -567,6 +577,56 @@ class TrainConfig:
     def __post_init__(self) -> None:
         if self.resume and self.overwrite:
             raise ValueError("Cannot resume and overwrite at the same time.")
+
+
+FORCEVLA_INPUT_FORCE_REPO_IDS = (
+    "flexiv_1plug_insert_inputForce",
+    "flexiv_insert_USB_inputForce",
+    "flexiv_peel_cucumber_inputForce",
+    "flexiv_pump_1bottle_inputForce",
+    "flexiv_wipe_board_inputForce",
+)
+
+# Held-out episodes per task = the last 2 episode indices of each dataset, i.e. exactly the
+# episodes that scripts/eval/eval_offline_action_error.py scores with its default --n-holdout 2.
+# Excluding these from training turns the offline eval into a genuine held-out generalization
+# probe. Indices are fixed/explicit (not computed) so the holdout set is documented and stable.
+FORCEVLA_HOLDOUT2_EPISODES = {
+    "flexiv_1plug_insert_inputForce": [49, 50],   # total 51
+    "flexiv_insert_USB_inputForce": [48, 49],     # total 50
+    "flexiv_peel_cucumber_inputForce": [41, 42],  # total 43
+    "flexiv_pump_1bottle_inputForce": [48, 49],   # total 50
+    "flexiv_wipe_board_inputForce": [48, 49],     # total 50
+}
+
+
+def _forcevla_lora_config(
+    *,
+    name: str,
+    repo_id: str | Sequence[str],
+    asset_id: str | None = None,
+    num_train_steps: int,
+    batch_size: int = 4,
+    assets_dir: str | None = None,
+    holdout_episodes: Mapping[str, Sequence[int]] | None = None,
+) -> TrainConfig:
+    return TrainConfig(
+        name=name,
+        model=pi0_force.Pi0_GuidanceConfig(paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"),
+        data=LeRobotForcevlaDataConfig(
+            repo_id=repo_id,
+            assets=AssetsConfig(assets_dir=assets_dir, asset_id=asset_id),
+            base_config=DataConfig(prompt_from_task=True),
+            holdout_episodes=holdout_episodes,
+        ),
+        weight_loader=weight_loaders.Pi0GuidanceWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
+        num_train_steps=num_train_steps,
+        freeze_filter=pi0_force.Pi0_GuidanceConfig(
+            paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
+        ).get_freeze_filter(),
+        ema_decay=None,
+        batch_size=batch_size,
+    )
 
 
 # Use `get_config` if you need to get a config by name in your code.
@@ -807,21 +867,55 @@ _CONFIGS = [
         num_train_steps=20_000,
     ),
 
-    TrainConfig(
+    _forcevla_lora_config(
         name="forcevla_lora",
-        model=pi0_force.Pi0_GuidanceConfig(paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"),
-        data=LeRobotForcevlaDataConfig(
-            repo_id="flexiv_peel_cucumber_inputForce",
-            base_config=DataConfig(prompt_from_task=True),
-        ),
-        weight_loader=weight_loaders.Pi0GuidanceWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
-        # weight_loader=weight_loaders.CheckpointWeightLoader("gs://openpi-assets/checkpoints/pi0_base/params"),
+        repo_id="flexiv_peel_cucumber_inputForce",
         num_train_steps=50_000,
-        freeze_filter=pi0_force.Pi0_GuidanceConfig(
-            paligemma_variant="gemma_2b_lora", action_expert_variant="gemma_300m_lora"
-        ).get_freeze_filter(),
-        ema_decay=None,
-        batch_size=4,
+    ),
+    _forcevla_lora_config(
+        name="forcevla_lora_peel_cucumber",
+        repo_id="flexiv_peel_cucumber_inputForce",
+        num_train_steps=10_000,
+    ),
+    _forcevla_lora_config(
+        name="forcevla_lora_plug_insert",
+        repo_id="flexiv_1plug_insert_inputForce",
+        num_train_steps=10_000,
+    ),
+    _forcevla_lora_config(
+        name="forcevla_lora_insert_usb",
+        repo_id="flexiv_insert_USB_inputForce",
+        num_train_steps=10_000,
+    ),
+    _forcevla_lora_config(
+        name="forcevla_lora_pump_bottle",
+        repo_id="flexiv_pump_1bottle_inputForce",
+        num_train_steps=10_000,
+    ),
+    _forcevla_lora_config(
+        name="forcevla_lora_wipe_board",
+        repo_id="flexiv_wipe_board_inputForce",
+        num_train_steps=10_000,
+    ),
+    _forcevla_lora_config(
+        name="forcevla_lora_all_input_force",
+        repo_id=FORCEVLA_INPUT_FORCE_REPO_IDS,
+        asset_id="forcevla_all_input_force",
+        num_train_steps=30_000,
+        batch_size=16,
+    ),
+    # Held-out variant of forcevla_lora_all_input_force: identical model/data/hparams, but the last
+    # 2 episodes of each task are excluded from training (FORCEVLA_HOLDOUT2_EPISODES). Reuses the
+    # baseline's norm stats (assets_dir override -> the all_input_force asset) so the only difference
+    # vs the baseline is the training data, isolating the held-out effect. Run from CWD=ForceVLA dir.
+    _forcevla_lora_config(
+        name="forcevla_lora_all_input_force_holdout2",
+        repo_id=FORCEVLA_INPUT_FORCE_REPO_IDS,
+        assets_dir="assets/forcevla_lora_all_input_force",
+        asset_id="forcevla_all_input_force",
+        num_train_steps=30_000,
+        batch_size=16,
+        holdout_episodes=FORCEVLA_HOLDOUT2_EPISODES,
     ),
     #
     # Debugging configs.
